@@ -1,47 +1,22 @@
 //! The settings window: what it shows and what a click, a key or a dropped file does in it.
 use crate::edit;
-use std::ptr::{null, null_mut};
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
-use windows_sys::Win32::Foundation::*;
-use windows_sys::Win32::Graphics::Dwm::DwmSetWindowAttribute;
-use windows_sys::Win32::Graphics::Gdi::*;
-use windows_sys::Win32::UI::Controls::WM_MOUSELEAVE;
-use windows_sys::Win32::UI::HiDpi::{AdjustWindowRectExForDpi, GetDpiForSystem};
-use windows_sys::Win32::UI::Input::KeyboardAndMouse::*;
-use windows_sys::Win32::UI::Shell::{DragAcceptFiles, DragFinish, DragQueryFileW, HDROP, ShellExecuteW};
-use windows_sys::Win32::UI::WindowsAndMessaging::*;
+#[cfg(windows)]
+#[path = "win/page.rs"]
+pub(crate) mod win;
 
 use dictagram::asr::{language_name, native_name};
 use dictagram::models_dir;
 
 use crate::canvas::{self, inside};
 use crate::settings::{self, Item, Lang, State, Tab};
-use crate::sys::{self, wide};
-use crate::{After, App, Menu, TOGGLE, after, download, downloads, history, jobs, point, with};
+use crate::shell;
+use crate::sys;
+use crate::config::{MOD_ALT, MOD_CONTROL, MOD_SHIFT, MOD_WIN, VK_CONTROL, VK_ESCAPE, VK_F1, VK_F24, VK_LWIN, VK_MENU, VK_RWIN, VK_SHIFT};
+use crate::{After, App, Menu, TOGGLE, download, downloads, history, jobs};
 
-/// The window, hidden until asked for; also whether it got a glass backdrop, and its scale.
-pub(crate) fn create(class: &[u16], instance: HINSTANCE) -> (HWND, bool, f32) {
-    unsafe {
-        let dpi = GetDpiForSystem();
-        let s = dpi as f32 / 96.0;
-        let style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX | 0x0005_0000;
-        let tall = (GetSystemMetrics(SM_CYSCREEN) - (120.0 * s) as i32).min((560.0 * s) as i32);
-        let mut r = RECT { left: 0, top: 0, right: (590.0 * s) as i32, bottom: tall };
-        AdjustWindowRectExForDpi(&mut r, style, 0, 0, dpi);
-        let page = CreateWindowExW(WS_EX_LAYERED, class.as_ptr(), wide("Dictagram Settings").as_ptr(), style, CW_USEDEFAULT, CW_USEDEFAULT, r.right - r.left, r.bottom - r.top, null_mut(), null_mut(), instance, null());
-        let dark = 1i32;
-        DwmSetWindowAttribute(page, 20 as _, (&dark as *const i32).cast(), 4);
-        for (attribute, colour) in [(35, 0x0012_1212u32), (36, 0x0012_1212), (34, 0x0026_2626)] {
-            DwmSetWindowAttribute(page, attribute as _, (&colour as *const u32).cast(), 4);
-        }
-        let glass = false;
-        SetWindowPos(page, null_mut(), 0, 0, 0, 0, 0x0037);
-        DragAcceptFiles(page, 1);
-        (page, glass, s)
-    }
-}
 
 pub(crate) type Listing = (Vec<Lang>, Vec<settings::Pack>, String);
 
@@ -208,14 +183,12 @@ impl App {
     }
 
     fn client(&self) -> (i32, i32) {
-        let mut r = RECT { left: 0, top: 0, right: 0, bottom: 0 };
-        unsafe { GetClientRect(self.page, &mut r) };
-        (r.right, r.bottom)
+        shell::client(self.page)
     }
 
     /// Draws the settings window, but only while someone can see it.
     fn paint_page(&mut self) {
-        if unsafe { IsIconic(self.page) != 0 || windows_sys::Win32::UI::WindowsAndMessaging::IsWindowVisible(self.page) == 0 } { return; }
+        if !shell::on_screen(self.page) { return; }
         self.render_page();
     }
 
@@ -227,9 +200,8 @@ impl App {
         (self.page_hits, self.full) = (hits, full);
         #[cfg(feature = "uitest")]
         crate::sys::probe("page.txt", &self.page_hits.iter().map(|(a, i)| format!("{i:?}\t{}\t{}\n", a[0] + a[2] / 2.0, a[1] + a[3] / 2.0)).collect::<String>());
-        let mut r: RECT = unsafe { std::mem::zeroed() };
-        unsafe { GetWindowRect(self.page, &mut r) };
-        canvas::present(self.page, &pix, r.left, r.top, 255);
+        let r = shell::bounds(self.page);
+        canvas::present(self.page, &pix, r.0, r.1, 255);
         // the spinner turns while a new version is on its way
         if matches!(model.update, crate::update::State::Downloading(_)) {
             self.animate();
@@ -237,7 +209,7 @@ impl App {
     }
 
     fn animate(&self) {
-        unsafe { SetTimer(self.page, 6, 15, None) };
+        shell::timer(self.page, 6, 15);
     }
 
     fn wheel(&mut self, delta: i16) {
@@ -320,37 +292,30 @@ impl App {
         }
         if self.capturing_talk && item != Item::TalkCapture {
             self.capturing_talk = false;
-            sys::capture_talk_key(null_mut());
+            sys::capture_talk_key(std::ptr::null_mut());
         }
         match item {
-            Item::Win(n) => unsafe {
-                if n == 2 {
-                    PostMessageW(self.page, WM_CLOSE, 0, 0);
-                } else {
-                    ShowWindow(self.page, if n == 0 { 6 } else if IsZoomed(self.page) != 0 { 9 } else { 3 });
-                }
-            },
+            Item::Win(n) => shell::window_button(self.page, n),
             Item::ShortcutUse(on) => {
                 self.cfg.combo = on;
                 self.register();
             }
             Item::Shortcut => {
                 self.capturing = true;
-                unsafe { UnregisterHotKey(self.main, TOGGLE) };
+                shell::unhotkey(self.main, TOGGLE);
             }
             Item::Language | Item::Mic | Item::Silence | Item::FileLangs => {
                 // a second click on the row that opened the list closes it
                 let toggled = self.menu_from == Some(item) && self.menu_closed.is_some_and(|t| t.elapsed() < Duration::from_millis(250));
                 if !toggled {
-                    let mut at = POINT { x: 0, y: 0 };
-                    unsafe { GetCursorPos(&mut at) };
+                    let at = shell::cursor();
                     let menu = match item {
                         Item::Mic => Menu::Mic,
                         Item::Silence => Menu::Silence,
                         Item::FileLangs => Menu::Files,
                         _ => Menu::Language,
                     };
-                    self.open_menu(menu, at.x, at.y);
+                    self.open_menu(menu, at.0, at.1);
                     self.menu_from = Some(item);
                 }
             }
@@ -389,7 +354,7 @@ impl App {
                     self.status = "All settings are back to how they were installed.".into();
                 }
             }
-            Item::Web(address) => open(std::path::Path::new(address)),
+            Item::Web(address) => shell::open(std::path::Path::new(address)),
             Item::AutoUpdate(on) => {
                 self.cfg.auto_update = on;
                 crate::update::AUTO.store(on, Ordering::SeqCst);
@@ -400,7 +365,7 @@ impl App {
             Item::UpdateCheck => crate::update::check(self.cfg.auto_update, crate::update_news(self.main as isize)),
             Item::UpdateGet => crate::update::check(true, crate::update_news(self.main as isize)),
             Item::UpdateInstall => crate::update::install(crate::update_news(self.main as isize)),
-            Item::DataFolder => open(&sys::data_dir()),
+            Item::DataFolder => shell::open(&sys::data_dir()),
             Item::Forget(i) => {
                 if i < self.history.len() {
                     self.history.remove(self.history.len() - 1 - i);
@@ -499,13 +464,13 @@ impl App {
                 }
             }
             Item::Folder => {
-                let dir = self.shared.lock().unwrap().job.as_ref().map(|j| wide(&j.folder.to_string_lossy()));
+                let dir = self.shared.lock().unwrap().job.as_ref().map(|j| j.folder.clone());
                 if let Some(d) = dir {
-                    unsafe { ShellExecuteW(null_mut(), wide("open").as_ptr(), d.as_ptr(), null(), null(), SW_SHOWNORMAL) };
+                    shell::open(&d);
                 }
             }
             Item::File => return Some(After::OpenFile),
-            Item::Words => open(&sys::words_file()),
+            Item::Words => shell::open(&sys::words_file()),
             Item::Download(i) => self.download(i),
             Item::Pause(i) => downloads::pause(&self.board, download::PACKS[i].0),
             Item::Discard(i) => downloads::cancel(&self.board, download::PACKS[i].0),
@@ -520,7 +485,7 @@ impl App {
             Item::ModelsOpen => {
                 let dir = models_dir();
                 let _ = std::fs::create_dir_all(&dir);
-                open(&dir);
+                shell::open(&dir);
             }
             Item::ModelsMove => return Some(After::ChooseFolder),
             Item::Import => return Some(After::Import),
@@ -624,7 +589,7 @@ impl App {
         if !self.capturing || matches!(vk, VK_SHIFT | VK_CONTROL | VK_MENU | VK_LWIN | VK_RWIN) {
             return;
         }
-        let down = |k: u16| unsafe { GetKeyState(k as i32) } < 0;
+        let down = shell::key_down;
         let mut mods = 0;
         for (keys, bit) in [([VK_CONTROL, VK_CONTROL], MOD_CONTROL), ([VK_MENU, VK_MENU], MOD_ALT), ([VK_SHIFT, VK_SHIFT], MOD_SHIFT), ([VK_LWIN, VK_RWIN], MOD_WIN)] {
             if keys.into_iter().any(down) {
@@ -662,207 +627,6 @@ impl App {
     }
 }
 
-fn open(path: &std::path::Path) {
-    #[cfg(feature = "uitest")]
-    return crate::sys::probe("opened.txt", &path.to_string_lossy());
-    let p = wide(&path.to_string_lossy());
-    unsafe { ShellExecuteW(null_mut(), wide("open").as_ptr(), p.as_ptr(), null(), null(), SW_SHOWNORMAL) };
-}
-
-pub(crate) unsafe extern "system" fn page_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
-    let next = match msg {
-        WM_PAINT => unsafe {
-            let mut ps: PAINTSTRUCT = std::mem::zeroed();
-            BeginPaint(hwnd, &mut ps);
-            with(|a| {
-                a.paint_page();
-                None
-            });
-            EndPaint(hwnd, &ps);
-            None
-        },
-        WM_TIMER if wp == 7 => with(|a| {
-            unsafe { KillTimer(a.page, 7) };
-            crate::PAGE_DUE.store(false, std::sync::atomic::Ordering::SeqCst);
-            a.paint_page();
-            None
-        }),
-        WM_ERASEBKGND => return 1,
-        WM_NCCALCSIZE if wp != 0 => unsafe {
-            if IsZoomed(hwnd) != 0 {
-                let r = &mut *(lp as *mut RECT);
-                let b = GetSystemMetrics(SM_CXSIZEFRAME) + GetSystemMetrics(92);
-                (r.left, r.top, r.right, r.bottom) = (r.left + b, r.top + b, r.right - b, r.bottom - b);
-            }
-            return 0;
-        },
-        WM_NCHITTEST => unsafe {
-            let mut p = POINT { x: lp as i16 as i32, y: (lp >> 16) as i16 as i32 };
-            ScreenToClient(hwnd, &mut p);
-            let mut c: RECT = std::mem::zeroed();
-            GetClientRect(hwnd, &mut c);
-            let (l, r, t, b) = (p.x < 6, p.x >= c.right - 6, p.y < 6, p.y >= c.bottom - 6);
-            let edge = match (t, b, l, r) {
-                (true, _, true, _) => 13, (true, _, _, true) => 14, (_, true, true, _) => 16, (_, true, _, true) => 17,
-                (true, ..) => 12, (_, true, ..) => 15, (_, _, true, _) => 10, (_, _, _, true) => 11,
-                _ => 0,
-            };
-            if edge != 0 && IsZoomed(hwnd) == 0 { return edge; }
-            let mut free = false;
-            with(|a| {
-                free = !a.page_hits.iter().any(|h| inside(h.0, p.x as f32, p.y as f32));
-                None
-            });
-            return if free { 2 } else { 1 };
-        },
-        WM_DPICHANGED => {
-            let r = unsafe { &*(lp as *const RECT) };
-            with(|a| {
-                a.s = (wp & 0xffff) as f32 / 96.0;
-                None
-            });
-            unsafe { SetWindowPos(hwnd, null_mut(), r.left, r.top, r.right - r.left, r.bottom - r.top, SWP_NOZORDER | SWP_NOACTIVATE) };
-            None
-        }
-        0x0006 if wp & 0xffff != 0 => with(|a| {
-            a.animate();
-            None
-        }),
-        0x0006 => with(|a| {
-            if std::mem::take(&mut a.capturing_talk) {
-                sys::capture_talk_key(null_mut());
-                a.refresh();
-            }
-            // left for another app while waiting for a shortcut: keep the old one working
-            if a.capturing {
-                a.capturing = false;
-                a.register();
-                a.refresh();
-            }
-            None
-        }),
-        // the edit box floats over its row, so it cannot stay when the window moves or changes size
-        0x0003 => with(|a| {
-            a.end_edit(edit::KEEP);
-            None
-        }),
-        0x0005 => with(|a| {
-            a.end_edit(edit::KEEP);
-            a.refresh();
-            None
-        }),
-        0x0024 => {
-            let s = unsafe { GetDpiForSystem() } as f32 / 96.0;
-            let info = unsafe { &mut *(lp as *mut windows_sys::Win32::UI::WindowsAndMessaging::MINMAXINFO) };
-            (info.ptMinTrackSize.x, info.ptMinTrackSize.y) = ((500.0 * s) as i32, (420.0 * s) as i32);
-            return 0;
-        }
-        WM_MOUSEWHEEL => with(|a| {
-            a.wheel((wp >> 16) as u16 as i16);
-            None
-        }),
-        WM_MOUSEMOVE => {
-            let mut track = TRACKMOUSEEVENT { cbSize: size_of::<TRACKMOUSEEVENT>() as u32, dwFlags: TME_LEAVE, hwndTrack: hwnd, dwHoverTime: 0 };
-            // a test posts its moves; the real pointer is elsewhere and must not cancel them
-            if !cfg!(feature = "uitest") {
-                unsafe { TrackMouseEvent(&mut track) };
-            }
-            with(|a| {
-                a.hover_at(Some(point(lp)));
-                None
-            })
-        }
-        WM_MOUSELEAVE => with(|a| {
-            a.hover_at(None);
-            None
-        }),
-        WM_SETCURSOR if (lp & 0xffff) as u32 == HTCLIENT => {
-            let mut hand = false;
-            with(|a| {
-                hand = a.page_hover.is_some();
-                None
-            });
-            if !hand {
-                return unsafe { DefWindowProcW(hwnd, msg, wp, lp) };
-            }
-            unsafe { SetCursor(LoadCursorW(null_mut(), IDC_HAND)) };
-            return 1;
-        }
-        edit::DONE => with(|a| {
-            // a box already closed may still have something on the way
-            if edit::is(lp) {
-                a.end_edit(wp);
-            }
-            None
-        }),
-        0x0133 /* WM_CTLCOLOREDIT */ => return edit::colors(wp as _),
-        WM_LBUTTONUP => with(|a| a.click_page(point(lp).0, point(lp).1)),
-        WM_KEYDOWN | WM_SYSKEYDOWN => with(|a| {
-            // Escape: give up a new shortcut, else clear the search, else close the window
-            if wp as u16 != VK_ESCAPE || a.capturing {
-                a.capture(wp as u16);
-            } else if a.query.is_empty() {
-                unsafe { PostMessageW(a.page, WM_CLOSE, 0, 0) };
-            } else {
-                a.query.clear();
-                a.refresh();
-            }
-            None
-        }),
-        WM_CHAR => with(|a| {
-            a.type_char(wp as u32);
-            None
-        }),
-        WM_TIMER if wp == 6 => with(|a| {
-            a.first_run_advance();
-            a.paint_page();
-            // long enough for the first run to melt away
-            let done = Duration::from_millis(700);
-            let hidden = unsafe { windows_sys::Win32::UI::WindowsAndMessaging::IsWindowVisible(a.page) } == 0;
-            let fetching = matches!(*crate::update::STATE.lock().unwrap(), crate::update::State::Downloading(_));
-            if hidden || (!fetching && a.onboard.is_none() && !settings::moving() && a.entered.elapsed() > done && a.flip.is_none_or(|(_, t)| t.elapsed() > done)) {
-                unsafe { KillTimer(a.page, 6) };
-            }
-            None
-        }),
-        WM_DROPFILES => {
-            let drop = wp as HDROP;
-            let count = unsafe { DragQueryFileW(drop, u32::MAX, null_mut(), 0) };
-            let paths: Vec<std::path::PathBuf> = (0..count)
-                .map(|i| {
-                    let mut buf = [0u16; 1024];
-                    let len = unsafe { DragQueryFileW(drop, i, buf.as_mut_ptr(), buf.len() as u32) } as usize;
-                    String::from_utf16_lossy(&buf[..len]).into()
-                })
-                .collect();
-            unsafe { DragFinish(drop) };
-            with(|a| {
-                a.stage(paths);
-                None
-            })
-        }
-        WM_CLOSE => {
-            unsafe { ShowWindow(hwnd, SW_HIDE) };
-            with(|a| {
-                a.end_edit(edit::KEEP);
-                if a.capturing {
-                    a.capturing = false;
-                    a.register();
-                }
-                a.capturing_talk = false;
-                sys::capture_talk_key(null_mut());
-                a.query.clear();
-                None
-            })
-        }
-        _ => return unsafe { DefWindowProcW(hwnd, msg, wp, lp) },
-    };
-    if let Some(n) = next {
-        after(n);
-    }
-    0
-}
-
 /// The first click on something that cannot be undone arms it; the second does it.
 fn confirmed(code: usize) -> bool {
     use std::sync::atomic::Ordering::Relaxed;
@@ -883,10 +647,9 @@ impl App {
         let Some((of, text)) = self.shared.lock().unwrap().job.as_ref().and_then(|j| j.cues.get(i).map(|c| (j.path.clone(), c.1.clone()))) else { return };
         self.paint_page();
         let Some(mut r) = self.cue_area(i) else { return };
-        let mut c: windows_sys::Win32::Foundation::RECT = unsafe { std::mem::zeroed() };
-        unsafe { windows_sys::Win32::UI::WindowsAndMessaging::GetClientRect(self.page, &mut c) };
+        let c = self.client();
         // keep a row of room above and below, so the arrows always find the next line
-        let (top, bottom) = (110.0 * self.s, c.bottom as f32 - 44.0 * self.s);
+        let (top, bottom) = (110.0 * self.s, c.1 as f32 - 44.0 * self.s);
         let by = if r[1] + r[3] > bottom { r[1] + r[3] - bottom } else if r[1] < top { r[1] - top } else { 0.0 };
         if by != 0.0 {
             self.scroll = (self.scroll + by).max(0.0);

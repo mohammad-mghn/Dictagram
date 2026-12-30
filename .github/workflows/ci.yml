@@ -49,6 +49,32 @@ jobs:
         run: |
           Start-Process -Wait .\target\release\Dictagram.exe -ArgumentList '--render', 'shots'
           Get-ChildItem shots
+      # The Windows app must look exactly as it did before the macOS work began: the same
+      # drawing code is run by the commit this branch started from, and the pictures are compared.
+      - uses: actions/checkout@v4
+        with:
+          repository: Evilenor/Dictagram
+          ref: 59d034be190267afba4fcbe34c3dc037ab7e6563
+          path: baseline
+        continue-on-error: true
+        id: baseline
+      - name: Compare the pictures with the original app's
+        if: steps.baseline.outcome == 'success'
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          cargo build --release --manifest-path baseline/Cargo.toml --bin Dictagram
+          foreach ($n in 'a','b') { Start-Process -Wait .\baseline\target\release\Dictagram.exe -ArgumentList '--render', "base_$n" }
+          $bad = @()
+          foreach ($f in Get-ChildItem base_a -Filter *.png) {
+            $a = (Get-FileHash $f.FullName).Hash
+            $b = (Get-FileHash "base_b\$($f.Name)").Hash
+            $h = (Get-FileHash "shots\$($f.Name)").Hash
+            if ($a -ne $b) { Write-Output "$($f.Name): moves by itself, not compared"; continue }
+            if ($a -ne $h) { $bad += $f.Name }
+          }
+          if ($bad) { throw "differs from the original app: $($bad -join ', ')" }
+          Write-Output 'every steady picture is identical to the original app'
       - uses: actions/upload-artifact@v4
         with:
           name: windows-screens

@@ -1,6 +1,8 @@
 //! Settings, clipboard, auto-paste, start with Windows.
 
-pub use crate::config::*;
+pub use crate::config::{APP, Config, data_dir, how_to, installed, languages, phrases, talk_label, talk_name, talk_vk, trouble, updated_from, words_file};
+#[cfg(feature = "uitest")]
+pub use crate::config::{note, picked, probe};
 use std::ptr::null_mut;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicIsize, Ordering::Relaxed};
 

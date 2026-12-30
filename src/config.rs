@@ -11,6 +11,12 @@ pub const MOD_CONTROL: u32 = 2;
 pub const MOD_SHIFT: u32 = 4;
 pub const MOD_WIN: u32 = 8;
 pub const VK_SPACE: u16 = 0x20;
+pub const VK_SHIFT: u16 = 0x10;
+pub const VK_CONTROL: u16 = 0x11;
+pub const VK_MENU: u16 = 0x12;
+pub const VK_LWIN: u16 = 0x5B;
+pub const VK_RWIN: u16 = 0x5C;
+pub const VK_ESCAPE: u16 = 0x1B;
 pub const VK_F1: u16 = 0x70;
 pub const VK_F24: u16 = 0x87;
 

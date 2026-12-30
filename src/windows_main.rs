@@ -1,3 +1,5 @@
+#[path = "win/shell.rs"]
+mod shell;
 mod audio;
 mod canvas;
 mod config;
@@ -22,31 +24,21 @@ mod worker;
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::ptr::{null, null_mut};
 use std::sync::atomic::AtomicBool;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::Ordering;
 static TAIL: std::sync::Mutex<()> = std::sync::Mutex::new(());
 use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use windows_sys::Win32::Foundation::*;
-use windows_sys::Win32::Graphics::Dwm::DwmFlush;
-use windows_sys::Win32::Graphics::Gdi::*;
-use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows_sys::Win32::System::Threading::CreateMutexW;
-use windows_sys::Win32::UI::Controls::Dialogs::*;
-use windows_sys::Win32::UI::HiDpi::*;
-use windows_sys::Win32::UI::Input::KeyboardAndMouse::*;
-use windows_sys::Win32::UI::Shell::*;
-use windows_sys::Win32::UI::WindowsAndMessaging::*;
+use crate::shell::Win;
 
 use dictagram::asr::language_name;
 
 use crate::canvas::{Area, Backdrop, Painter, inside};
 use crate::overlay::Hit;
 use crate::settings::{Item, Tab};
-use crate::sys::{Config, wide};
+use crate::sys::Config;
 use crate::worker::{Cmd, Shared};
 
 /// Tells the windows that something about an update changed.
@@ -59,30 +51,23 @@ pub(crate) fn update_news(hwnd: isize) -> impl Fn() + Clone + Send + 'static {
 
 /// What the tray icon is showing about updates, and whether the last notice was about one.
 static TRAY_NEWS: Mutex<Option<(String, bool)>> = Mutex::new(None);
-static UPDATE_NOTICE: AtomicBool = AtomicBool::new(false);
+pub(crate) static UPDATE_NOTICE: AtomicBool = AtomicBool::new(false);
 
-const WM_ENGINE: u32 = WM_APP + 1;
-const WM_TRAY: u32 = WM_APP + 2;
-const WM_SHOW: u32 = WM_APP + 3;
-const WM_CTRL: u32 = WM_APP + 4;
 /// A press shorter than this is a tap, not a hold.
 const TAP_MS: u32 = 350;
-const WM_FIELD: u32 = WM_APP + 5;
-/// The timer that brings back news that found the window busy.
-const RETRY: usize = 90;
-const TOGGLE: i32 = 1;
+pub(crate) const TOGGLE: i32 = 1;
 const ESCAPE: i32 = 2;
 
 /// Windows hands out posted messages before mouse clicks, so a backlog of them leaves every
 /// button dead. Only one "there is news" message is ever waiting.
-static NEWS: AtomicBool = AtomicBool::new(false);
+pub(crate) static NEWS: AtomicBool = AtomicBool::new(false);
 /// A download, a file or a folder move changed what the settings window shows.
 pub(crate) static PAGE_NEWS: AtomicBool = AtomicBool::new(false);
 /// A repaint of the settings window is already on its way.
 pub(crate) static PAGE_DUE: AtomicBool = AtomicBool::new(false);
 
 pub(crate) fn news(hwnd: isize) {
-    if !NEWS.swap(true, Ordering::SeqCst) && unsafe { PostMessageW(hwnd as HWND, WM_ENGINE, 0, 0) } == 0 {
+    if !NEWS.swap(true, Ordering::SeqCst) && !shell::wake(hwnd as Win) {
         NEWS.store(false, Ordering::SeqCst);
     }
 }
@@ -94,11 +79,9 @@ fn release(mic: Option<audio::Mic>) {
         std::thread::spawn(move || drop(m));
     }
 }
-/// Explorer sends this when it restarts, and the tray icon has to come back.
-static TASKBAR: AtomicU32 = AtomicU32::new(0);
 
 /// Work that runs a message loop of its own, so it happens outside the borrow of the app.
-enum After {
+pub(crate) enum After {
     OpenFile,
     Import,
     ChooseFolder,
@@ -108,7 +91,7 @@ enum After {
 
 /// Which list the floating menu shows.
 #[derive(Clone, Copy)]
-enum Menu { Tray, Language, Mic, Silence, Files }
+pub(crate) enum Menu { Tray, Language, Mic, Silence, Files }
 
 /// Choices for "stop after silence", in seconds; 0 never stops.
 const SILENCE: [u32; 5] = [0, 3, 5, 10, 20];
@@ -117,10 +100,10 @@ fn silence_name(seconds: u32) -> String {
     if seconds == 0 { "Off".into() } else { format!("After {seconds} seconds") }
 }
 
-struct App {
-    main: HWND,
-    page: HWND,
-    popup: HWND,
+pub(crate) struct App {
+    main: Win,
+    page: Win,
+    popup: Win,
     painter: Painter,
     cfg: Config,
     shared: Arc<Mutex<Shared>>,
@@ -137,8 +120,8 @@ struct App {
     /// Counts dictations: a new one may start while the last is still being written.
     utterance: u64,
     /// Where each dictation that is being written has to go.
-    pending: HashMap<u64, HWND>,
-    target: HWND,
+    pending: HashMap<u64, Win>,
+    target: Win,
     since: Instant,
     spoken: Duration,
     message: String,
@@ -150,7 +133,7 @@ struct App {
     born: Instant,
     /// The picture behind the panel, the window that was in front then, and when to take it again.
     back: Option<Backdrop>,
-    back_of: HWND,
+    back_of: Win,
     regrab: Option<Instant>,
     /// The language recognised last (automatic mode).
     heard: String,
@@ -211,9 +194,9 @@ struct App {
     raised: Instant,
 }
 
-thread_local!(static APP: RefCell<Option<App>> = const { RefCell::new(None) });
+thread_local!(pub(crate) static APP: RefCell<Option<App>> = const { RefCell::new(None) });
 
-fn with(f: impl FnOnce(&mut App) -> Option<After>) -> Option<After> {
+pub(crate) fn with(f: impl FnOnce(&mut App) -> Option<After>) -> Option<After> {
     APP.with(|a| a.try_borrow_mut().ok().and_then(|mut a| a.as_mut().and_then(f)))
 }
 
@@ -248,20 +231,6 @@ fn model_entries(list: &mut Vec<popup::Entry>, i: usize, code: &str, parked: boo
     }
 }
 
-fn scale_of(monitor: HMONITOR) -> f32 {
-    let (mut x, mut y) = (96u32, 96u32);
-    unsafe { GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut x, &mut y) };
-    x as f32 / 96.0
-}
-
-/// The work area of the monitor that holds the point.
-fn work_area(x: i32, y: i32) -> RECT {
-    let mut info: MONITORINFO = unsafe { std::mem::zeroed() };
-    info.cbSize = size_of::<MONITORINFO>() as u32;
-    unsafe { GetMonitorInfoW(MonitorFromPoint(POINT { x, y }, MONITOR_DEFAULTTONEAREST), &mut info) };
-    info.rcWork
-}
-
 impl App {
     fn forced(&self) -> Option<String> {
         (!self.cfg.lang.is_empty()).then(|| self.cfg.lang.clone())
@@ -269,13 +238,11 @@ impl App {
 
     fn register(&mut self) {
         sys::set_talk_key(&self.cfg.talk_key);
-        sys::hook_right_ctrl(self.main, WM_CTRL as i32);
+        sys::hook_right_ctrl(self.main, shell::CTRL as i32);
         worker::KEEP_READY.store(self.cfg.keep_ready, Ordering::SeqCst);
-        unsafe {
-            UnregisterHotKey(self.main, TOGGLE);
-            if self.cfg.combo && RegisterHotKey(self.main, TOGGLE, self.cfg.mods | MOD_NOREPEAT, self.cfg.vk) == 0 {
-                self.status = format!("{} is used by another app. Pick another shortcut.", self.cfg.shortcut_name());
-            }
+        shell::unhotkey(self.main, TOGGLE);
+        if self.cfg.combo && !shell::hotkey(self.main, TOGGLE, self.cfg.mods, self.cfg.vk) {
+            self.status = format!("{} is used by another app. Pick another shortcut.", self.cfg.shortcut_name());
         }
     }
 
@@ -283,7 +250,7 @@ impl App {
     fn refresh(&self) {
         self.listed.borrow_mut().take();
         if !PAGE_DUE.swap(true, Ordering::SeqCst) {
-            unsafe { SetTimer(self.page, 7, 1, None) };
+            shell::timer(self.page, 7, 1);
         }
     }
 
@@ -324,32 +291,27 @@ impl App {
         self.heard.clear();
         jobs::DICTATING.store(true, Ordering::SeqCst);
         field::warm_up(if self.cfg.paste { self.seek() } else { field::Seek::Off });
-        unsafe {
-            self.target = GetForegroundWindow();
-            for timer in [2, 3, 4] {
-                KillTimer(self.main, timer);
-            }
-            if !open {
-                let monitor = MonitorFromWindow(self.target, MONITOR_DEFAULTTONEAREST);
-                let mut info: MONITORINFO = std::mem::zeroed();
-                info.cbSize = size_of::<MONITORINFO>() as u32;
-                GetMonitorInfoW(monitor, &mut info);
-                self.ps = scale_of(monitor) * self.cfg.panel_scale();
-                self.centre = (info.rcWork.left + info.rcWork.right) / 2;
-                self.bottom = info.rcWork.bottom - (24.0 * self.ps) as i32;
-                // take the picture of what is behind before the panel covers it
-                if IsWindowVisible(self.main) != 0 {
-                    ShowWindow(self.main, SW_HIDE);
-                    DwmFlush();
-                }
-                self.grab();
-                self.born = Instant::now();
-            }
-            RegisterHotKey(self.main, ESCAPE, MOD_NOREPEAT, VK_ESCAPE as u32);
-            SetTimer(self.main, 1, 16, None);
-            self.paint();
-            ShowWindow(self.main, SW_SHOWNOACTIVATE);
+        self.target = shell::front();
+        for timer in [2, 3, 4] {
+            shell::kill_timer(self.main, timer);
         }
+        if !open {
+            let screen = shell::screen_of(self.target);
+            self.ps = screen.scale * self.cfg.panel_scale();
+            self.centre = (screen.work.0 + screen.work.2) / 2;
+            self.bottom = screen.work.3 - (24.0 * self.ps) as i32;
+            // take the picture of what is behind before the panel covers it
+            if shell::visible(self.main) {
+                shell::hide(self.main);
+                shell::flush();
+            }
+            self.grab();
+            self.born = Instant::now();
+        }
+        shell::hotkey(self.main, ESCAPE, 0, 0x1B);
+        shell::timer(self.main, 1, 16);
+        self.paint();
+        shell::show(self.main);
         sys::raise(self.main);
         self.raised = Instant::now();
     }
@@ -359,13 +321,13 @@ impl App {
         let k = |v: f32| (v * self.ps).ceil() as i32;
         let (w, h) = (k(overlay::WIDTH), k(overlay::TALLEST));
         self.back = Backdrop::grab(self.centre - w / 2, self.bottom - h, w, h + k(24.0));
-        self.back_of = unsafe { GetForegroundWindow() };
+        self.back_of = shell::front();
         self.regrab = None;
     }
 
     /// Another window came forward while the panel is open: the glass has to show that one.
     fn follow(&mut self) {
-        let front = unsafe { GetForegroundWindow() };
+        let front = shell::front();
         // it stays in front of everything, also of windows that put themselves there after it
         if !self.menu_open && (front != self.back_of || self.raised.elapsed() >= Duration::from_millis(400)) {
             self.raised = Instant::now();
@@ -378,12 +340,10 @@ impl App {
         if self.regrab.is_some_and(|t| Instant::now() >= t) {
             self.regrab = None;
             // left out of captures for one frame, so it can see what is under itself
-            unsafe {
-                if SetWindowDisplayAffinity(self.main, WDA_EXCLUDEFROMCAPTURE) != 0 {
-                    DwmFlush();
-                    self.grab();
-                    SetWindowDisplayAffinity(self.main, WDA_NONE);
-                }
+            if shell::exclude_from_capture(self.main, true) {
+                shell::flush();
+                self.grab();
+                shell::exclude_from_capture(self.main, false);
             }
         }
     }
@@ -391,7 +351,7 @@ impl App {
     /// The talk key. What a tap and a hold do is the person's choice (`cfg.talk_mode`); `at` is
     /// when it happened, so that a slow start never turns a hold into a tap.
     fn ctrl(&mut self, what: usize, at: u32) {
-        let at = if at == 0 { unsafe { windows_sys::Win32::System::SystemInformation::GetTickCount() } } else { at };
+        let at = if at == 0 { shell::ticks() } else { at };
         match what {
             0 => {
                 if std::mem::take(&mut self.stopping) {
@@ -409,7 +369,7 @@ impl App {
                     "hold" if brief => self.cancel(),
                     "double" if brief => {
                         self.tap = true;
-                        unsafe { SetTimer(self.main, 3, 400, None) };
+                        shell::timer(self.main, 3, 400);
                     }
                     "tap-hold" if brief => self.latched = true,
                     _ => self.finish(),
@@ -437,7 +397,7 @@ impl App {
             }
             _ if self.tap => {
                 (self.tap, self.latched) = (false, true);
-                unsafe { KillTimer(self.main, 3) };
+                shell::kill_timer(self.main, 3);
             }
             _ if self.latched => self.stopping = true,
             _ => {}
@@ -499,13 +459,11 @@ impl App {
         (self.down, self.tap, self.stopping, self.back) = (None, false, false, None);
         self.close_menu();
         jobs::DICTATING.store(false, Ordering::SeqCst);
-        unsafe {
-            for timer in [1, 2, 3] {
-                KillTimer(self.main, timer);
-            }
-            UnregisterHotKey(self.main, ESCAPE);
-            ShowWindow(self.main, SW_HIDE);
+        for timer in [1, 2, 3] {
+            shell::kill_timer(self.main, timer);
         }
+        shell::unhotkey(self.main, ESCAPE);
+        shell::hide(self.main);
     }
 
     fn paint(&mut self) {
@@ -588,21 +546,17 @@ impl App {
     #[cfg(feature = "uitest")]
     sys::note("toast.txt", &format!("{message}\n"));
         self.hits.clear();
-        unsafe {
-            ShowWindow(self.main, SW_HIDE);
-            DwmFlush();
-        }
+        shell::hide(self.main);
+        shell::flush();
         let size = overlay::toast(&mut self.painter, message, self.ps, None);
         let (w, h) = (size.width() as i32, size.height() as i32);
         let back = Backdrop::grab(self.centre - w / 2, self.bottom - h, w, h);
         let behind = back.as_ref().map(|b| (b, self.centre, self.bottom));
         let pix = overlay::toast(&mut self.painter, message, self.ps, behind);
         canvas::present(self.main, &pix, self.centre - w / 2, self.bottom - h, 255);
-        unsafe {
-            ShowWindow(self.main, SW_SHOWNOACTIVATE);
-            sys::raise(self.main);
-            SetTimer(self.main, 4, 2600, None);
-        }
+        shell::show(self.main);
+        sys::raise(self.main);
+        shell::timer(self.main, 4, 2600);
     }
 
     fn seek(&self) -> field::Seek {
@@ -614,7 +568,7 @@ impl App {
     }
 
     /// Puts a finished dictation where it belongs: typed if something takes text, else copied.
-    fn deliver(&mut self, id: u64, target: HWND, text: &str) -> bool {
+    fn deliver(&mut self, id: u64, target: Win, text: &str) -> bool {
         let tidied = dictagram::asr::tidy(text, self.cfg.no_period, self.cfg.latin_digits);
         let text = tidied.as_str();
         if text.is_empty() {
@@ -623,23 +577,21 @@ impl App {
         if self.cfg.history {
             history::add(&mut self.history, text);
         }
-        unsafe {
-            if !target.is_null() && IsWindow(target) != 0 && GetForegroundWindow() != target {
-                SetForegroundWindow(target);
-            }
+        if !target.is_null() && shell::is_window(target) && shell::front() != target {
+            shell::focus(target);
         }
         // for a moment after one window hands over to another, none is in front
-        let mut window = unsafe { GetForegroundWindow() };
+        let mut window = shell::front();
         for _ in 0..20 {
             if !window.is_null() {
                 break;
             }
             std::thread::sleep(Duration::from_millis(10));
-            window = unsafe { GetForegroundWindow() };
+            window = shell::front();
         }
         let paste = self.cfg.paste && window != self.page && !sys::out_of_reach(window);
         let way = if paste { field::Way::Typed } else { field::Way::Copied };
-        field::send(field::Job { id, window: window as isize, text: text.to_owned(), way, seek: self.seek(), before: None }, self.main, WM_FIELD);
+        field::send(field::Job { id, window: window as isize, text: text.to_owned(), way, seek: self.seek(), before: None }, self.main, shell::FIELD);
         true
     }
 
@@ -656,7 +608,7 @@ impl App {
             // closed with Escape while the box was being looked for
             if worker::CANCELLED.load(Ordering::SeqCst) != id {
                 self.put_away(id);
-                self.type_out(window as HWND, &text, way, before);
+                self.type_out(window as Win, &text, way, before);
             }
         }
         if field::lost() && self.cfg.paste_note {
@@ -665,9 +617,9 @@ impl App {
         }
     }
 
-    fn type_out(&mut self, window: HWND, text: &str, way: field::Way, before: Option<String>) {
+    fn type_out(&mut self, window: Win, text: &str, way: field::Way, before: Option<String>) {
         // the keyboard may have moved on while the box was being looked for
-        let way = if unsafe { GetForegroundWindow() } == window { way } else { field::Way::Copied };
+        let way = if shell::front() == window { way } else { field::Way::Copied };
         let paste = way != field::Way::Copied;
         // Return is pressed only when the words are known to be in a box
         let enter = self.cfg.enter && way == field::Way::Typed;
@@ -688,7 +640,7 @@ impl App {
             // with Return pressed the box empties itself, so there is nothing to compare
             if self.cfg.paste_note && way == field::Way::Typed {
                 if let Some(before) = before {
-                    field::check(before, self.main, WM_FIELD);
+                    field::check(before, self.main, shell::FIELD);
                 }
             }
         }
@@ -707,15 +659,7 @@ impl App {
         UPDATE_NOTICE.store(false, Ordering::SeqCst);
     #[cfg(feature = "uitest")]
     sys::note("balloon.txt", &format!("{text}\n"));
-        let mut n = tray_data(self.main);
-        n.uFlags = NIF_INFO;
-        for (to, from) in n.szInfo.iter_mut().zip(text.encode_utf16().take(255)) {
-            *to = from;
-        }
-        for (to, from) in n.szInfoTitle.iter_mut().zip("Dictagram".encode_utf16()) {
-            *to = from;
-        }
-        unsafe { Shell_NotifyIconW(NIM_MODIFY, &n) };
+        shell::balloon(self.main, text);
     }
 
     /// The engine or a download has news.
@@ -732,7 +676,7 @@ impl App {
                 self.message = error.clone();
                 release(self.mic.take());
                 self.finishing = true;
-                unsafe { SetTimer(self.main, 2, 4000, None) };
+                shell::timer(self.main, 2, 4000);
             } else {
                 self.balloon(&error);
             }
@@ -762,7 +706,7 @@ impl App {
         let news = update::waiting();
         let mut shown = TRAY_NEWS.lock().unwrap();
         if *shown != news {
-            set_tray(self.main, NIM_MODIFY);
+            shell::tray_refresh(self.main);
             *shown = news;
         }
         drop(shown);
@@ -829,13 +773,13 @@ impl App {
     }
 
     fn draw_menu(&mut self) -> popup::Drawn {
-        let (at, work) = (self.menu_at, work_area(self.menu_at.0, self.menu_at.1));
+        let (at, work) = (self.menu_at, shell::screen_at(self.menu_at.0, self.menu_at.1).work);
         // towards whichever side has more room
-        let down = work.bottom - at.1 > at.1 - work.top;
-        let tallest = if down { work.bottom - at.1 } else { at.1 - work.top };
+        let down = work.3 - at.1 > at.1 - work.1;
+        let tallest = if down { work.3 - at.1 } else { at.1 - work.1 };
         popup::draw(&mut self.painter, &self.menu, self.hover, self.menu_s, tallest as f32, self.menu_back.as_ref(), |w, h| {
-            let y = if down { at.1.min(work.bottom - h) } else { at.1 - h };
-            (at.0.min(work.right - w).max(work.left), y.max(work.top))
+            let y = if down { at.1.min(work.3 - h) } else { at.1 - h };
+            (at.0.min(work.2 - w).max(work.0), y.max(work.1))
         })
     }
 
@@ -845,17 +789,15 @@ impl App {
         self.menu_from = None;
         (self.menu, self.menu_kind) = (self.entries(kind), kind);
         (self.menu_at, self.hover) = ((x, bottom), usize::MAX);
-        self.menu_s = scale_of(unsafe { MonitorFromPoint(POINT { x, y: bottom }, MONITOR_DEFAULTTONEAREST) });
+        self.menu_s = shell::screen_at(x, bottom).scale;
         // a first pass finds where it will be, so the picture behind it can be taken
         let first = self.draw_menu();
         self.menu_back = Backdrop::grab(first.at.0, first.at.1, first.pix.width() as i32, first.pix.height() as i32);
         (self.menu_born, self.menu_open) = (Instant::now(), true);
         self.paint_menu();
-        unsafe {
-            RegisterHotKey(self.main, ESCAPE, MOD_NOREPEAT, VK_ESCAPE as u32);
-            SetWindowPos(self.popup, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
-            SetTimer(self.main, 5, 16, None);
-        }
+        shell::hotkey(self.main, ESCAPE, 0, 0x1B);
+        sys::raise(self.popup);
+        shell::timer(self.main, 5, 16);
     }
 
     fn paint_menu(&mut self) {
@@ -875,27 +817,21 @@ impl App {
             return;
         }
         (self.menu_closed, self.menu_back) = (Some(Instant::now()), None);
-        unsafe {
-            KillTimer(self.main, 5);
-            ShowWindow(self.popup, SW_HIDE);
-            if !self.visible {
-                UnregisterHotKey(self.main, ESCAPE);
-            }
+        shell::kill_timer(self.main, 5);
+        shell::hide(self.popup);
+        if !self.visible {
+            shell::unhotkey(self.main, ESCAPE);
         }
     }
 
     /// While the menu is up: hover light, the opening motion, and a click outside closes it.
     fn watch_menu(&mut self) {
-        let mut at = POINT { x: 0, y: 0 };
-        let mut r = RECT { left: 0, top: 0, right: 0, bottom: 0 };
-        unsafe {
-            GetCursorPos(&mut at);
-            GetWindowRect(self.popup, &mut r);
-        }
-        let (x, y) = ((at.x - r.left) as f32, (at.y - r.top) as f32);
+        let at = shell::cursor();
+        let r = shell::bounds(self.popup);
+        let (x, y) = ((at.0 - r.0) as f32, (at.1 - r.1) as f32);
         let over = self.menu_hits.iter().find(|h| inside(h.0, x, y)).map_or(usize::MAX, |h| h.1);
-        let pressed = [VK_LBUTTON, VK_RBUTTON].iter().any(|&k| unsafe { GetAsyncKeyState(k as i32) } < 0);
-        let outside = at.x < r.left || at.x >= r.right || at.y < r.top || at.y >= r.bottom;
+        let pressed = shell::mouse_down();
+        let outside = at.0 < r.0 || at.0 >= r.2 || at.1 < r.1 || at.1 >= r.3;
         let opening = self.menu_born.elapsed() < Duration::from_millis(220);
         if pressed && outside && !opening {
             self.close_menu();
@@ -917,7 +853,7 @@ impl App {
         match id {
             1 => {
                 self.start();
-                self.target = null_mut(); // wherever the focus is when you finish
+                self.target = std::ptr::null_mut(); // wherever the focus is when you finish
             }
             2 => {
                 (self.tab, self.scroll) = (Tab::Files, 0.0);
@@ -931,10 +867,7 @@ impl App {
             },
             4 => {
                 self.keep_edits();
-                unsafe {
-                    Shell_NotifyIconW(NIM_DELETE, &tray_data(self.main));
-                    PostQuitMessage(0);
-                }
+                shell::quit(self.main);
             }
             5 => {
                 (self.tab, self.scroll) = (Tab::Languages, 0.0);
@@ -1049,10 +982,9 @@ impl App {
                 // a click on the pill while the menu is up has just closed it
                 if self.menu_closed.is_none_or(|t| t.elapsed() > Duration::from_millis(250)) {
                     let pill = self.hits.iter().find(|h| h.1 == Hit::Language)?.0;
-                    let mut r = RECT { left: 0, top: 0, right: 0, bottom: 0 };
-                    unsafe { GetWindowRect(self.main, &mut r) };
+                    let r = shell::bounds(self.main);
                     let edge = |v: f32| (v * self.ps) as i32;
-                    self.open_menu(Menu::Language, r.left + pill[0] as i32 - edge(16.0), r.top + pill[1] as i32 + edge(10.0));
+                    self.open_menu(Menu::Language, r.0 + pill[0] as i32 - edge(16.0), r.1 + pill[1] as i32 + edge(10.0));
                 }
             }
             Hit::Copy => {
@@ -1082,14 +1014,11 @@ impl App {
 
     fn show_page(&mut self) {
         self.entered = Instant::now();
-        unsafe {
-            if IsWindowVisible(self.page) == 0 {
-                self.render_page(); // the first frame is ready before the window appears
-            }
-            ShowWindow(self.page, SW_SHOWNORMAL);
-            SetForegroundWindow(self.page);
-            SetTimer(self.page, 6, 15, None);
+        if !shell::visible(self.page) {
+            self.render_page(); // the first frame is ready before the window appears
         }
+        shell::show_normal(self.page);
+        shell::timer(self.page, 6, 15);
         self.refresh();
     }
 
@@ -1120,113 +1049,9 @@ impl App {
     }
 }
 
-fn tray_data(hwnd: HWND) -> NOTIFYICONDATAW {
-    let mut n: NOTIFYICONDATAW = unsafe { std::mem::zeroed() };
-    n.cbSize = size_of::<NOTIFYICONDATAW>() as u32;
-    n.hWnd = hwnd;
-    n.uID = 1;
-    n
-}
-
-fn add_tray(hwnd: HWND) {
-    set_tray(hwnd, NIM_ADD);
-}
-
-/// The tray icon, with a red dot and a telling tooltip while a new version waits.
-fn set_tray(hwnd: HWND, action: u32) {
-    let news = update::waiting();
-    let mut tray = tray_data(hwnd);
-    tray.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
-    tray.uCallbackMessage = WM_TRAY;
-    // the small size, drawn for it, not the big one scaled down
-    unsafe {
-        let side = GetSystemMetrics(SM_CXSMICON);
-        tray.hIcon = if news.is_some() {
-            let mut pix = mark::draw(side as u32);
-            let n = side as f32;
-            canvas::disc(&mut pix, n * 0.72, n * 0.28, n * 0.28, [255, 255, 255, 255]);
-            canvas::disc(&mut pix, n * 0.72, n * 0.28, n * 0.21, [255, 69, 58, 255]);
-            sys::icon_from(&pix)
-        } else {
-            LoadImageW(GetModuleHandleW(null()), 1 as *const u16, IMAGE_ICON, side, side, 0) as HICON
-        };
-    }
-    let tip = match &news {
-        Some((version, true)) => format!("Dictagram: version {version} is ready to install"),
-        Some((version, false)) => format!("Dictagram: version {version} is available"),
-        None => "Dictagram".into(),
-    };
-    for (to, from) in tray.szTip.iter_mut().zip(tip.encode_utf16().take(127)) {
-        *to = from;
-    }
-    unsafe {
-        Shell_NotifyIconW(action, &tray);
-        // the taskbar keeps its own copy
-        DestroyIcon(tray.hIcon);
-    }
-}
-
-const AUDIO: &str = "Video and audio\0*.mp4;*.mkv;*.mov;*.webm;*.avi;*.m4v;*.wmv;*.flv;*.ts;*.mpg;*.mpeg;*.3gp;*.wav;*.mp3;*.m4a;*.aac;*.flac;*.ogg;*.oga;*.opus\0All files\0*.*\0";
-const MODELS: &str = "Model files\0*.gz;*.tzf\0All files\0*.*\0";
-
-/// Asks where to write a text file.
-fn save_as(owner: HWND, name: &str) -> Option<PathBuf> {
-    #[cfg(feature = "uitest")]
-    return sys::picked().into_iter().next();
-    let (filter, extension) = (wide("Text file\0*.txt\0"), wide("txt"));
-    let mut buf = vec![0u16; 1024];
-    for (to, from) in buf.iter_mut().zip(name.encode_utf16()) {
-        *to = from;
-    }
-    let mut o: OPENFILENAMEW = unsafe { std::mem::zeroed() };
-    o.lStructSize = size_of::<OPENFILENAMEW>() as u32;
-    o.hwndOwner = owner;
-    o.lpstrFilter = filter.as_ptr();
-    o.lpstrDefExt = extension.as_ptr();
-    o.lpstrFile = buf.as_mut_ptr();
-    o.nMaxFile = buf.len() as u32;
-    o.Flags = OFN_OVERWRITEPROMPT | OFN_NOCHANGEDIR;
-    if unsafe { GetSaveFileNameW(&mut o) } == 0 {
-        return None;
-    }
-    let end = buf.iter().position(|&c| c == 0).unwrap_or(0);
-    Some(String::from_utf16_lossy(&buf[..end]).into())
-}
-
-fn pick_file(owner: HWND, filter: &str) -> Option<PathBuf> {
-    pick_files(owner, filter, false).into_iter().next()
-}
-
-fn pick_files(owner: HWND, filter: &str, many: bool) -> Vec<PathBuf> {
-    #[cfg(feature = "uitest")]
-    return sys::picked();
-    let filter = wide(filter);
-    let mut buf = vec![0u16; 32 * 1024];
-    let mut o: OPENFILENAMEW = unsafe { std::mem::zeroed() };
-    o.lStructSize = size_of::<OPENFILENAMEW>() as u32;
-    o.hwndOwner = owner;
-    o.lpstrFilter = filter.as_ptr();
-    o.lpstrFile = buf.as_mut_ptr();
-    o.nMaxFile = buf.len() as u32;
-    o.Flags = OFN_FILEMUSTEXIST | OFN_NOCHANGEDIR;
-    if many {
-        o.Flags |= OFN_ALLOWMULTISELECT | OFN_EXPLORER;
-    }
-    if unsafe { GetOpenFileNameW(&mut o) } == 0 {
-        return Vec::new();
-    }
-    // one file: its path. Several: the folder, then each name, then an empty one.
-    let parts: Vec<String> = buf.split(|&c| c == 0).take_while(|p| !p.is_empty()).map(String::from_utf16_lossy).collect();
-    match parts.split_first() {
-        Some((dir, names)) if !names.is_empty() => names.iter().map(|n| PathBuf::from(dir).join(n)).collect(),
-        Some((one, _)) => vec![one.into()],
-        None => Vec::new(),
-    }
-}
-
 /// Dialogs run their own message loop, so the app is not borrowed while one is open.
 fn after(what: After) {
-    let mut owner = null_mut();
+    let mut owner = std::ptr::null_mut();
     with(|a| {
         owner = a.page;
         None
@@ -1242,7 +1067,7 @@ fn after(what: After) {
             });
         }
         After::ExportHistory => {
-            let Some(path) = save_as(owner, "Dictagram history.txt") else { return };
+            let Some(path) = shell::save_as(owner, "Dictagram history.txt") else { return };
             with(|a| {
                 let text: String = a.history.iter().map(|e| format!("[{}] {}\r\n\r\n", e.when, e.text.replace('\n', "\r\n"))).collect();
                 a.status = match std::fs::write(&path, text) {
@@ -1254,7 +1079,7 @@ fn after(what: After) {
             });
         }
         After::OpenFile => {
-            let chosen = pick_files(owner, AUDIO, true);
+            let chosen = shell::pick_files(owner, shell::Filter::Media, true);
             if !chosen.is_empty() {
                 with(|a| {
                     a.stage(chosen);
@@ -1263,7 +1088,7 @@ fn after(what: After) {
             }
         }
         After::Import => {
-            if let Some(p) = pick_file(owner, MODELS) {
+            if let Some(p) = shell::pick_file(owner, shell::Filter::Models) {
                 let result = download::import(&dictagram::models_dir(), &p);
                 with(|a| {
                     a.status = match result {
@@ -1307,128 +1132,46 @@ fn after(what: After) {
     }
 }
 
-fn point(lp: LPARAM) -> (f32, f32) {
-    ((lp & 0xffff) as i16 as f32, ((lp >> 16) & 0xffff) as i16 as f32)
-}
-
-unsafe extern "system" fn main_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
-    let next = match msg {
-        WM_HOTKEY => with(|a| {
-            match wp as i32 {
-                TOGGLE if a.visible && !a.finishing => a.finish(),
-                TOGGLE => a.start(),
-                _ if a.menu_open => a.close_menu(),
-                _ => a.cancel(),
-            }
-            None
-        }),
-        WM_CTRL => with(|a| {
-            if wp == 6 {
-                a.talk_captured(lp as u32);
-            } else {
-                a.ctrl(wp, lp as u32);
-            }
-            None
-        }),
-        WM_FIELD | WM_ENGINE => {
-            if msg == WM_ENGINE {
-                NEWS.store(false, Ordering::SeqCst);
-            }
-            if APP.with(|a| a.try_borrow_mut().is_err()) {
-                unsafe { SetTimer(hwnd, RETRY, 100, None) };
-            }
-            with(|a| {
-                if msg == WM_ENGINE { a.update() } else { a.place() }
-                None
-            })
-        }
-        WM_TIMER => with(|a| {
-            match wp {
-                RETRY => {
-                    unsafe { KillTimer(a.main, RETRY) };
-                    a.update();
-                    a.place();
-                }
-                1 if a.visible => {
-                    a.follow();
-                    a.auto_stop();
-                    a.check_mic();
-                    a.paint();
-                }
-                2 => a.hide(),
-                3 => {
-                    unsafe { KillTimer(a.main, 3) };
-                    if a.tap {
-                        a.cancel(); // a single short tap: nothing was meant
-                    }
-                }
-                4 => {
-                    unsafe { KillTimer(a.main, 4) };
-                    if !a.visible {
-                        unsafe { ShowWindow(a.main, SW_HIDE) };
-                    }
-                }
-                5 => a.watch_menu(),
-                _ => {}
-            }
-            None
-        }),
-        WM_LBUTTONUP => with(|a| a.click(point(lp).0, point(lp).1)),
-        WM_TRAY if lp as u32 == WM_RBUTTONUP => with(|a| {
-            let mut at = POINT { x: 0, y: 0 };
-            unsafe { GetCursorPos(&mut at) };
-            a.open_menu(Menu::Tray, at.x, at.y + (14.0 * a.s) as i32);
-            None
-        }),
-        WM_TRAY if lp as u32 == NIN_BALLOONUSERCLICK && UPDATE_NOTICE.load(Ordering::SeqCst) => with(|a| {
-            a.open_about();
-            None
-        }),
-        WM_TRAY if lp as u32 == WM_LBUTTONUP => with(|a| {
+/// The windows exist: starts the workers and the state of the program.
+pub(crate) fn launch(main: Win, page: Win, popup: Win, glass: bool, s: f32) {
+    let shared = Arc::new(Mutex::new(Shared::default()));
+    let target = main as isize;
+    let tx = worker::spawn(shared.clone(), move || news(target));
+    let files = jobs::spawn(shared.clone(), move || {
+        PAGE_NEWS.store(true, Ordering::SeqCst);
+        news(target);
+    });
+    let now = Instant::now();
+    let mut app = App {
+        main, page, popup, painter: Painter::new(), cfg: Config::load(), shared, tx, files, staged: Vec::new(), status: String::new(),
+        mic: None, visible: false, finishing: false, utterance: 0, pending: HashMap::new(), target: std::ptr::null_mut(), since: now, spoken: Duration::ZERO,
+        message: String::new(), centre: 0, bottom: 0, ps: s, hits: Vec::new(), born: now, back: None, back_of: std::ptr::null_mut(), regrab: None,
+        heard: String::new(), pill: Default::default(), swapped: now, copied: None, down: None, tap: false, latched: false, stopping: false, spoiled: false,
+        menu: Vec::new(), menu_kind: Menu::Tray, menu_hits: Vec::new(), menu_back: None, menu_at: (0, 0), menu_born: now, menu_closed: None, menu_open: false, menu_s: s, menu_from: None, hover: 0,
+        s, glass, tab: Tab::Dictation, scroll: 0.0, full: 0.0, capturing: false, capturing_talk: false, page_hits: Vec::new(), page_hover: None, flip: None, entered: now,
+        onboard: None, listed: Default::default(), query: String::new(), board: Default::default(), history: history::load(), heard_at: (now, 0), raised: now,
+    };
+    app.register();
+    // the installer works silently, so say that it did
+    if sys::updated_from(env!("CARGO_PKG_VERSION")) {
+        app.balloon(concat!("Dictagram was updated to version ", env!("CARGO_PKG_VERSION"), "."));
+    }
+    update::AUTO.store(app.cfg.auto_update, Ordering::SeqCst);
+    update::watch(update_news(main as isize));
+    // a first run gets its own window: welcome, languages, how to speak
+    if sys::installed().is_empty() {
+        app.tab = Tab::Languages;
+        let files: Vec<&'static str> = download::PACKS.iter().map(|p| p.0).collect();
+        app.onboard = Some(settings::onboard::Onboard::new(&sys::keyboard_languages(), &files));
+    }
+    let ask = app.tab == Tab::Languages;
+    APP.with(|a| *a.borrow_mut() = Some(app));
+    if ask {
+        with(|a| {
             a.show_page();
             None
-        }),
-        WM_SHOW => with(|a| {
-            a.show_page();
-            None
-        }),
-        // another program asks us to quit: the installer, before it replaces the file
-        WM_CLOSE => {
-            with(|a| {
-                a.keep_edits();
-                None
-            });
-            unsafe { PostQuitMessage(0) };
-            return 0;
-        }
-        WM_MOUSEACTIVATE => return MA_NOACTIVATE as LRESULT, // never steal the focus from where you type
-        // Windows is shutting down or signing out
-        WM_ENDSESSION if wp != 0 => with(|a| {
-            a.keep_edits();
-            None
-        }),
-        _ if msg != 0 && msg == TASKBAR.load(Ordering::Relaxed) => {
-            add_tray(hwnd);
-            None
-        }
-        _ => return unsafe { DefWindowProcW(hwnd, msg, wp, lp) },
-    };
-    if let Some(n) = next {
-        after(n);
+        });
     }
-    0
-}
-
-unsafe extern "system" fn popup_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
-    let next = match msg {
-        WM_LBUTTONUP => with(|a| a.click_menu(point(lp).0, point(lp).1)),
-        WM_MOUSEACTIVATE => return MA_NOACTIVATE as LRESULT,
-        _ => return unsafe { DefWindowProcW(hwnd, msg, wp, lp) },
-    };
-    if let Some(n) = next {
-        after(n);
-    }
-    0
 }
 
 /// `--download fa` fetches a language without opening a window.
@@ -1456,81 +1199,5 @@ fn main() {
         }
         _ => {}
     }
-    unsafe {
-        SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
-        let (class, page_class, popup_class) = (wide("DictagramMain"), wide("DictagramSettings"), wide("DictagramMenu"));
-        CreateMutexW(null(), 0, wide(&format!("Local\\{}", sys::APP)).as_ptr());
-        if GetLastError() == ERROR_ALREADY_EXISTS {
-            let running = FindWindowW(class.as_ptr(), null());
-            if !running.is_null() {
-                PostMessageW(running, WM_SHOW, 0, 0);
-            }
-            return;
-        }
-        sys::heal_autostart(Config::load().autostart);
-        let instance = GetModuleHandleW(null());
-        let icon = LoadIconW(instance, 1 as *const u16);
-        for (name, proc) in [(&class, main_proc as unsafe extern "system" fn(HWND, u32, WPARAM, LPARAM) -> LRESULT), (&page_class, page::page_proc), (&popup_class, popup_proc)] {
-            let mut w: WNDCLASSW = std::mem::zeroed();
-            w.lpfnWndProc = Some(proc);
-            w.hInstance = instance;
-            w.hIcon = icon;
-            w.hCursor = LoadCursorW(null_mut(), IDC_ARROW);
-            w.lpszClassName = name.as_ptr();
-            RegisterClassW(&w);
-        }
-        let floating = WS_EX_LAYERED | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE;
-        let main = CreateWindowExW(floating, class.as_ptr(), wide("Dictagram").as_ptr(), WS_POPUP, 0, 0, 0, 0, null_mut(), null_mut(), instance, null());
-        let popup = CreateWindowExW(floating, popup_class.as_ptr(), wide("Dictagram menu").as_ptr(), WS_POPUP, 0, 0, 0, 0, null_mut(), null_mut(), instance, null());
-        let (page, glass, s) = page::create(&page_class, instance);
-
-        TASKBAR.store(RegisterWindowMessageW(wide("TaskbarCreated").as_ptr()), Ordering::Relaxed);
-        add_tray(main);
-
-        let shared = Arc::new(Mutex::new(Shared::default()));
-        let target = main as isize;
-        let tx = worker::spawn(shared.clone(), move || news(target));
-        let files = jobs::spawn(shared.clone(), move || {
-            PAGE_NEWS.store(true, Ordering::SeqCst);
-            news(target);
-        });
-        let now = Instant::now();
-        let mut app = App {
-            main, page, popup, painter: Painter::new(), cfg: Config::load(), shared, tx, files, staged: Vec::new(), status: String::new(),
-            mic: None, visible: false, finishing: false, utterance: 0, pending: HashMap::new(), target: null_mut(), since: now, spoken: Duration::ZERO,
-            message: String::new(), centre: 0, bottom: 0, ps: s, hits: Vec::new(), born: now, back: None, back_of: null_mut(), regrab: None,
-            heard: String::new(), pill: Default::default(), swapped: now, copied: None, down: None, tap: false, latched: false, stopping: false, spoiled: false,
-            menu: Vec::new(), menu_kind: Menu::Tray, menu_hits: Vec::new(), menu_back: None, menu_at: (0, 0), menu_born: now, menu_closed: None, menu_open: false, menu_s: s, menu_from: None, hover: 0,
-            s, glass, tab: Tab::Dictation, scroll: 0.0, full: 0.0, capturing: false, capturing_talk: false, page_hits: Vec::new(), page_hover: None, flip: None, entered: now,
-            onboard: None, listed: Default::default(), query: String::new(), board: Default::default(), history: history::load(), heard_at: (now, 0), raised: now,
-        };
-        app.register();
-        // the installer works silently, so say that it did
-        if sys::updated_from(env!("CARGO_PKG_VERSION")) {
-            app.balloon(concat!("Dictagram was updated to version ", env!("CARGO_PKG_VERSION"), "."));
-        }
-        update::AUTO.store(app.cfg.auto_update, Ordering::SeqCst);
-        update::watch(update_news(main as isize));
-        // a first run gets its own window: welcome, languages, how to speak
-        if sys::installed().is_empty() {
-            app.tab = Tab::Languages;
-            let files: Vec<&'static str> = download::PACKS.iter().map(|p| p.0).collect();
-            app.onboard = Some(settings::onboard::Onboard::new(&sys::keyboard_languages(), &files));
-        }
-        let ask = app.tab == Tab::Languages;
-        APP.with(|a| *a.borrow_mut() = Some(app));
-        if ask {
-            with(|a| {
-                a.show_page();
-                None
-            });
-        }
-
-        let mut msg: MSG = std::mem::zeroed();
-        while GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
-            TranslateMessage(&msg);
-            DispatchMessageW(&msg);
-        }
-        Shell_NotifyIconW(NIM_DELETE, &tray_data(main));
-    }
+    shell::run();
 }
