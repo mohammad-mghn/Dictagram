@@ -1,7 +1,39 @@
 //! What was dictated, newest last, kept in one small file on this PC so no text is ever lost.
 use std::path::PathBuf;
 
-use windows_sys::Win32::System::SystemInformation::GetLocalTime;
+/// (month, day, hour, minute) now, local time.
+#[cfg(windows)]
+fn local_time() -> (u16, u16, u16, u16) {
+    let t = unsafe {
+        let mut t = std::mem::zeroed();
+        windows_sys::Win32::System::SystemInformation::GetLocalTime(&mut t);
+        t
+    };
+    (t.wMonth, t.wDay, t.wHour, t.wMinute)
+}
+
+#[cfg(not(windows))]
+fn local_time() -> (u16, u16, u16, u16) {
+    #[repr(C)]
+    struct Tm {
+        sec: i32,
+        min: i32,
+        hour: i32,
+        day: i32,
+        month: i32,
+        rest: [i64; 6],
+    }
+    unsafe extern "C" {
+        fn time(to: *mut i64) -> i64;
+        fn localtime_r(at: *const i64, out: *mut Tm) -> *mut Tm;
+    }
+    unsafe {
+        let now = time(std::ptr::null_mut());
+        let mut tm: Tm = std::mem::zeroed();
+        localtime_r(&now, &mut tm);
+        ((tm.month + 1) as u16, tm.day as u16, tm.hour as u16, tm.min as u16)
+    }
+}
 
 use crate::sys::data_dir;
 
@@ -33,12 +65,8 @@ pub fn save(list: &[Entry]) {
 }
 
 pub fn add(list: &mut Vec<Entry>, text: &str) {
-    let t = unsafe {
-        let mut t = std::mem::zeroed();
-        GetLocalTime(&mut t);
-        t
-    };
-    list.push(Entry { when: format!("{:02}-{:02} {:02}:{:02}", t.wMonth, t.wDay, t.wHour, t.wMinute), text: text.into() });
+    let (month, day, hour, minute) = local_time();
+    list.push(Entry { when: format!("{month:02}-{day:02} {hour:02}:{minute:02}"), text: text.into() });
     let extra = list.len().saturating_sub(KEEP);
     list.drain(..extra);
     save(list);

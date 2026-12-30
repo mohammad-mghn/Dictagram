@@ -1,8 +1,11 @@
 //! A tiny software renderer: shapes by tiny-skia, text (Persian too) by cosmic-text, blitted by GDI.
 use cosmic_text::{Align, Attrs, Buffer, Color, Family, FontSystem, Metrics, Shaping, SwashCache, Weight};
 use tiny_skia::{FillRule, LineCap, Paint, Path, PathBuilder, Pixmap, Stroke, Transform};
+#[cfg(windows)]
 use windows_sys::Win32::Foundation::{HWND, POINT, SIZE};
+#[cfg(windows)]
 use windows_sys::Win32::Graphics::Gdi::*;
+#[cfg(windows)]
 use windows_sys::Win32::UI::WindowsAndMessaging::{ULW_ALPHA, UpdateLayeredWindow};
 
 pub type Rgba = [u8; 4];
@@ -310,6 +313,7 @@ impl Painter {
     }
 }
 
+#[cfg(windows)]
 fn bitmap_info(w: i32, h: i32) -> BITMAPINFO {
     let mut info: BITMAPINFO = unsafe { std::mem::zeroed() };
     info.bmiHeader.biSize = size_of::<BITMAPINFOHEADER>() as u32;
@@ -336,6 +340,13 @@ pub fn sheen(pix: &mut Pixmap, a: Area, r: f32, from: Rgba, to: Rgba, angle: f32
 }
 
 /// Shows the picture, with its transparency, as the whole of a layered window at (x, y).
+#[cfg(not(windows))]
+pub fn present(window: crate::shell::Win, pix: &Pixmap, x: i32, y: i32, alpha: u8) {
+    crate::shell::present(window, pix, x, y, alpha);
+}
+
+/// Shows the picture, with its transparency, as the whole of a layered window at (x, y).
+#[cfg(windows)]
 pub fn present(hwnd: HWND, pix: &Pixmap, x: i32, y: i32, alpha: u8) {
     let (w, h) = (pix.width() as i32, pix.height() as i32);
     unsafe {
@@ -416,6 +427,13 @@ const SHRINK: usize = 4;
 
 impl Backdrop {
     /// Grabs a screen rectangle. Call it while the window that will sit there is not on screen.
+    #[cfg(not(windows))]
+    pub fn grab(_x: i32, _y: i32, _w: i32, _h: i32) -> Option<Backdrop> {
+        None // reading the screen needs a permission here; the glass is drawn without it
+    }
+
+    /// Grabs a screen rectangle. Call it while the window that will sit there is not on screen.
+    #[cfg(windows)]
     pub fn grab(x: i32, y: i32, w: i32, h: i32) -> Option<Backdrop> {
         if w <= 0 || h <= 0 {
             return None;

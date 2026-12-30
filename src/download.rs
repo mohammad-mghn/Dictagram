@@ -3,15 +3,24 @@
 //! Windows HTTP stack, so the system proxy is honoured.
 use std::io::Write;
 use std::path::Path;
-use std::ptr::{null, null_mut};
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::time::Duration;
 
+#[cfg(windows)]
+use std::ptr::{null, null_mut};
+#[cfg(windows)]
 use windows_sys::Win32::Networking::WinHttp::*;
+#[cfg(windows)]
 use windows_sys::Win32::Security::Cryptography::{BCRYPT_SHA1_ALG_HANDLE, BCryptHash};
+#[cfg(windows)]
 use windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
 
+#[cfg(windows)]
 use crate::sys::wide;
+#[cfg(not(windows))]
+pub use crate::net::free_space;
+#[cfg(not(windows))]
+use crate::net::{blob_id, pull};
 
 /// The same files in two official places: the engine author's repository (pinned commit) and
 /// Telegram's page on Hugging Face.
@@ -72,13 +81,16 @@ pub const PACKS: [Pack; 38] = [
     ("yue.tzf", 39728127, "072482a3ba57013df0d1028769ff7af8dfa1e42d"),
 ];
 
+#[cfg(windows)]
 struct Handle(*mut core::ffi::c_void);
+#[cfg(windows)]
 impl Drop for Handle {
     fn drop(&mut self) {
         unsafe { WinHttpCloseHandle(self.0) };
     }
 }
 
+#[cfg(windows)]
 fn handle(h: *mut core::ffi::c_void) -> Result<Handle, String> {
     if h.is_null() { Err(format!("network error: {}", std::io::Error::last_os_error())) } else { Ok(Handle(h)) }
 }
@@ -112,6 +124,7 @@ pub fn discard(dir: &Path, name: &str) {
 }
 
 /// Free bytes on the drive that holds `dir`.
+#[cfg(windows)]
 pub fn free_space(dir: &Path) -> Option<u64> {
     let there = dir.ancestors().find(|d| d.is_dir())?;
     let mut free = 0u64;
@@ -120,6 +133,7 @@ pub fn free_space(dir: &Path) -> Option<u64> {
 }
 
 /// Appends what the server still has to `part`.
+#[cfg(windows)]
 fn pull((host, root): (&str, &str), name: &str, part: &Path, stop: &AtomicBool, report: &dyn Fn(News)) -> Result<(), String> {
     let have = std::fs::metadata(part).map_or(0, |m| m.len());
     let fail = || format!("network error: {}", std::io::Error::last_os_error());
@@ -165,6 +179,7 @@ fn pull((host, root): (&str, &str), name: &str, part: &Path, stop: &AtomicBool, 
     }
 }
 
+#[cfg(windows)]
 fn blob_id(data: &[u8]) -> String {
     let mut all = format!("blob {}\0", data.len()).into_bytes();
     all.extend_from_slice(data);

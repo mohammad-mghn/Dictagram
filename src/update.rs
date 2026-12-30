@@ -1,15 +1,28 @@
 //! New versions from the project's GitHub releases: asked for, fetched, checked against the
 //! release's SHA-256, then handed to the installer. Nothing about the user is sent.
 use std::path::PathBuf;
-use std::ptr::{null, null_mut};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
 
+#[cfg(windows)]
+use std::ptr::{null, null_mut};
+#[cfg(windows)]
 use windows_sys::Win32::Networking::WinHttp::*;
+#[cfg(windows)]
 use windows_sys::Win32::Security::Cryptography::{BCRYPT_SHA256_ALG_HANDLE, BCryptHash};
+#[cfg(windows)]
 use windows_sys::Win32::UI::Shell::ShellExecuteW;
 
+#[cfg(windows)]
 use crate::sys::wide;
+#[cfg(not(windows))]
+use crate::net::sha256;
+
+/// The file of a release that updates the program, and what it is called here.
+#[cfg(windows)]
+const INSTALLER_FILE: &str = "Dictagram-Setup.exe";
+#[cfg(not(windows))]
+const INSTALLER_FILE: &str = "Dictagram.dmg";
 
 const LATEST: &str = "https://api.github.com/repos/Evilenor/Dictagram/releases/latest";
 const DOWNLOADS: &str = "https://github.com/Evilenor/Dictagram/releases/download/";
@@ -81,7 +94,7 @@ pub fn parse(json: &str, than: &str) -> Result<Option<Release>, String> {
         // an asset's checksum comes before its address
         let asset = &json[from..at];
         from = at + URL.len();
-        if url.starts_with(DOWNLOADS) && url.ends_with("/Dictagram-Setup.exe") {
+        if url.starts_with(DOWNLOADS) && url.ends_with(&format!("/{INSTALLER_FILE}")) {
             let sha = asset.rfind(DIGEST).and_then(|d| value(&asset[d + DIGEST.len()..])).and_then(|v| v.strip_prefix("sha256:"));
             let sha = sha.filter(|h| h.len() == 64).ok_or("The release has no checksum, so it was not downloaded")?;
             return Ok(Some(Release { version: tag.trim_start_matches('v').into(), url: url.into(), sha256: sha.to_ascii_lowercase() }));
@@ -90,18 +103,28 @@ pub fn parse(json: &str, than: &str) -> Result<Option<Release>, String> {
     Err(format!("Release {tag} has no installer yet"))
 }
 
+#[cfg(windows)]
 struct Handle(*mut core::ffi::c_void);
+#[cfg(windows)]
 impl Drop for Handle {
     fn drop(&mut self) {
         unsafe { WinHttpCloseHandle(self.0) };
     }
 }
 
+#[cfg(windows)]
 fn handle(h: *mut core::ffi::c_void) -> Result<Handle, String> {
     if h.is_null() { Err(format!("No connection ({})", std::io::Error::last_os_error())) } else { Ok(Handle(h)) }
 }
 
 /// Fetches an https address, following redirects; gives the status and the body.
+#[cfg(not(windows))]
+fn get(url: &str) -> Result<(u32, Vec<u8>), String> {
+    crate::net::get(url, MOST)
+}
+
+/// Fetches an https address, following redirects; gives the status and the body.
+#[cfg(windows)]
 fn get(url: &str) -> Result<(u32, Vec<u8>), String> {
     let fail = || format!("No connection ({})", std::io::Error::last_os_error());
     let (host, path) = url.strip_prefix("https://").and_then(|u| u.split_once('/')).ok_or("bad address")?;
@@ -133,6 +156,7 @@ fn get(url: &str) -> Result<(u32, Vec<u8>), String> {
     }
 }
 
+#[cfg(windows)]
 fn sha256(data: &[u8]) -> String {
     let mut out = [0u8; 32];
     unsafe { BCryptHash(BCRYPT_SHA256_ALG_HANDLE, null(), 0, data.as_ptr(), data.len() as u32, out.as_mut_ptr(), 32) };
@@ -140,11 +164,11 @@ fn sha256(data: &[u8]) -> String {
 }
 
 fn folder() -> PathBuf {
-    PathBuf::from(std::env::var_os("LOCALAPPDATA").unwrap_or_else(|| ".".into())).join("Dictagram").join("update")
+    dictagram::local_root().join("Dictagram").join("update")
 }
 
 fn file_of(r: &Release) -> PathBuf {
-    folder().join(format!("Dictagram-Setup-{}.exe", r.version))
+    folder().join(format!("Dictagram-Setup-{}.{}", r.version, if cfg!(windows) { "exe" } else { "dmg" }))
 }
 
 fn verified(r: &Release) -> bool {
@@ -223,13 +247,21 @@ pub fn install(news: impl Fn() + Send + 'static) {
         if true {
             return crate::sys::probe("opened.txt", &file_of(&r).to_string_lossy());
         }
-        let file = wide(&file_of(&r).to_string_lossy());
-        let done = unsafe { ShellExecuteW(null_mut(), wide("open").as_ptr(), file.as_ptr(), wide("--quiet").as_ptr(), null(), 1) };
-        // 5: you said no to Windows' question, so the update simply stays waiting
-        if done as isize == 5 {
-            set(State::Ready(r), &news);
-        } else if done as isize <= 32 {
-            set(State::Failed("Windows did not allow the installer to run".into()), &news);
+        #[cfg(windows)]
+        {
+            let file = wide(&file_of(&r).to_string_lossy());
+            let done = unsafe { ShellExecuteW(null_mut(), wide("open").as_ptr(), file.as_ptr(), wide("--quiet").as_ptr(), null(), 1) };
+            // 5: you said no to Windows' question, so the update simply stays waiting
+            if done as isize == 5 {
+                set(State::Ready(r), &news);
+            } else if done as isize <= 32 {
+                set(State::Failed("Windows did not allow the installer to run".into()), &news);
+            }
+        }
+        // the disk image opens in Finder: the new Dictagram is dragged over the old one
+        #[cfg(not(windows))]
+        if !std::process::Command::new("open").arg(file_of(&r)).status().is_ok_and(|s| s.success()) {
+            set(State::Failed("The update could not be opened".into()), &news);
         }
     });
 }
@@ -277,10 +309,10 @@ mod tests {
     fn reads_the_installer_from_a_release() {
         let (good, other) = ("A".repeat(64), "b".repeat(64));
         let base = format!("{DOWNLOADS}v0.2.0");
-        let json = format!(r#"{{"tag_name":"v0.2.0","assets":[{{"name":"x.zip","digest":"sha256:{other}","browser_download_url":"{base}/x.zip"}},{{"name":"Dictagram-Setup.exe","digest": "sha256:{good}","browser_download_url": "{base}/Dictagram-Setup.exe"}}],"body":"\"tag_name\""}}"#);
+        let json = format!(r#"{{"tag_name":"v0.2.0","assets":[{{"name":"x.zip","digest":"sha256:{other}","browser_download_url":"{base}/x.zip"}},{{"name":"{INSTALLER_FILE}","digest": "sha256:{good}","browser_download_url": "{base}/{INSTALLER_FILE}"}}],"body":"\"tag_name\""}}"#);
         let r = parse(&json, "0.1.0").unwrap().unwrap();
         assert_eq!((r.version.as_str(), r.sha256.as_str()), ("0.2.0", "a".repeat(64).as_str()));
-        assert_eq!(r.url, format!("{base}/Dictagram-Setup.exe"));
+        assert_eq!(r.url, format!("{base}/{INSTALLER_FILE}"));
         assert_eq!(parse(&json, "0.2.0"), Ok(None));
         // no checksum, or an address outside the project: nothing is offered
         assert!(parse(&json.replace(&format!("\"sha256:{good}\""), "null"), "0.1.0").is_err());

@@ -187,7 +187,7 @@ impl App {
     }
 
     /// Draws the settings window, but only while someone can see it.
-    fn paint_page(&mut self) {
+    pub(crate) fn paint_page(&mut self) {
         if !shell::on_screen(self.page) { return; }
         self.render_page();
     }
@@ -212,7 +212,7 @@ impl App {
         shell::timer(self.page, 6, 15);
     }
 
-    fn wheel(&mut self, delta: i16) {
+    pub(crate) fn wheel(&mut self, delta: i16) {
         self.end_edit(edit::KEEP);
         let limit = (self.full - self.client().1 as f32).max(0.0);
         self.scroll = (self.scroll - delta as f32 / 120.0 * 70.0 * self.s).clamp(0.0, limit);
@@ -220,7 +220,7 @@ impl App {
         self.refresh();
     }
 
-    fn hover_at(&mut self, at: Option<(f32, f32)>) {
+    pub(crate) fn hover_at(&mut self, at: Option<(f32, f32)>) {
         let item = at.and_then(|(x, y)| self.page_hits.iter().rev().find(|h| inside(h.0, x, y)).map(|h| h.1));
         if item != self.page_hover {
             self.page_hover = item;
@@ -230,7 +230,7 @@ impl App {
     }
 
     /// Typing on the Languages page searches the list.
-    fn type_char(&mut self, code: u32) {
+    pub(crate) fn type_char(&mut self, code: u32) {
         if code == 27 {
             return; // Escape is handled as a key press
         }
@@ -277,7 +277,7 @@ impl App {
         self.animate();
     }
 
-    fn click_page(&mut self, x: f32, y: f32) -> Option<After> {
+    pub(crate) fn click_page(&mut self, x: f32, y: f32) -> Option<After> {
         // later entries lie on top of earlier ones
         let item = self.page_hits.iter().rev().find(|h| inside(h.0, x, y))?.1;
         self.status.clear();
@@ -556,7 +556,7 @@ impl App {
     }
 
     /// Once everything chosen has arrived, the lesson starts by itself.
-    fn first_run_advance(&mut self) {
+    pub(crate) fn first_run_advance(&mut self) {
         if let Some(o) = self.onboard.as_mut().filter(|o| o.step == 2) {
             let dir = models_dir();
             if o.picked.iter().all(|&i| dir.join(download::PACKS[i].0).exists()) {
@@ -585,7 +585,7 @@ impl App {
     }
 
     /// A key pressed while the shortcut row is waiting.
-    fn capture(&mut self, vk: u16) {
+    pub(crate) fn capture(&mut self, vk: u16) {
         if !self.capturing || matches!(vk, VK_SHIFT | VK_CONTROL | VK_MENU | VK_LWIN | VK_RWIN) {
             return;
         }
@@ -684,7 +684,7 @@ impl App {
         }
     }
 
-    fn end_edit(&mut self, what: usize) {
+    pub(crate) fn end_edit(&mut self, what: usize) {
         let Some(f) = edit::take() else { return };
         settings::EDITING.store(usize::MAX, std::sync::atomic::Ordering::Relaxed);
         let (line, text) = (f.line, f.text());

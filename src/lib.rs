@@ -18,7 +18,7 @@ pub fn settings_root() -> PathBuf {
 }
 
 /// Windows: %LOCALAPPDATA%. macOS: ~/Library/Application Support.
-fn local_root() -> PathBuf {
+pub fn local_root() -> PathBuf {
     #[cfg(windows)]
     return PathBuf::from(std::env::var_os("LOCALAPPDATA").unwrap_or_else(|| ".".into()));
     #[cfg(not(windows))]

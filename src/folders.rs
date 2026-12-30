@@ -1,15 +1,29 @@
 //! Choosing where the models live, and moving them there.
 use std::path::{Path, PathBuf};
 
+#[cfg(windows)]
 use windows_sys::Win32::Foundation::HWND;
+#[cfg(windows)]
 use windows_sys::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoTaskMemFree};
+#[cfg(windows)]
 use windows_sys::Win32::UI::Shell::{BIF_NEWDIALOGSTYLE, BIF_RETURNONLYFSDIRS, BROWSEINFOW, SHBrowseForFolderW, SHGetPathFromIDListW};
 
 use dictagram::{models_choice, models_dir};
 
+#[cfg(windows)]
 use crate::sys::wide;
 
+/// The folder picker of this system.
+#[cfg(not(windows))]
+pub fn choose(owner: crate::shell::Win, title: &str) -> Option<PathBuf> {
+    #[cfg(feature = "uitest")]
+    return { let _ = (owner, title); crate::sys::picked().into_iter().next() };
+    #[cfg(not(feature = "uitest"))]
+    crate::shell::pick_folder(owner, title)
+}
+
 /// The Windows folder picker.
+#[cfg(windows)]
 pub fn choose(owner: HWND, title: &str) -> Option<PathBuf> {
     #[cfg(feature = "uitest")]
     return { let _ = (owner, title); crate::sys::picked().into_iter().next() };

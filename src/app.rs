@@ -1,22 +1,48 @@
+#[cfg(windows)]
 #[path = "win/shell.rs"]
 mod shell;
+#[cfg(target_os = "macos")]
+#[path = "mac/shell.rs"]
+mod shell;
+#[cfg(windows)]
 mod audio;
+#[cfg(target_os = "macos")]
+#[path = "mac/audio.rs"]
+mod audio;
+#[cfg(target_os = "macos")]
+#[path = "mac/cf.rs"]
+mod cf;
 mod canvas;
 mod config;
 mod download;
+#[cfg(windows)]
+mod edit;
+#[cfg(target_os = "macos")]
+#[path = "mac/edit.rs"]
 mod edit;
 mod downloads;
+#[cfg(windows)]
+mod field;
+#[cfg(target_os = "macos")]
+#[path = "mac/field.rs"]
 mod field;
 mod folders;
 mod history;
 mod jobs;
 mod mark;
 mod glow;
+#[cfg(target_os = "macos")]
+#[path = "mac/net.rs"]
+mod net;
 mod overlay;
 mod page;
 mod popup;
 mod render;
 mod settings;
+#[cfg(windows)]
+mod sys;
+#[cfg(target_os = "macos")]
+#[path = "mac/sys.rs"]
 mod sys;
 mod update;
 mod worker;
