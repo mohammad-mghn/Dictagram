@@ -1,5 +1,6 @@
 mod audio;
 mod canvas;
+mod config;
 mod download;
 mod edit;
 mod downloads;

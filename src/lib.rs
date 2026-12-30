@@ -10,7 +10,7 @@ pub fn models_choice() -> PathBuf {
 }
 
 /// Windows: %APPDATA%. macOS: ~/Library/Application Support.
-fn settings_root() -> PathBuf {
+pub fn settings_root() -> PathBuf {
     #[cfg(windows)]
     return PathBuf::from(std::env::var_os("APPDATA").unwrap_or_else(|| ".".into()));
     #[cfg(not(windows))]
