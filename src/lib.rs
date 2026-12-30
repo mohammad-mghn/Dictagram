@@ -6,7 +6,28 @@ use std::path::{Path, PathBuf};
 
 /// Where the folder the user chose for the models is written down.
 pub fn models_choice() -> PathBuf {
-    PathBuf::from(std::env::var_os("APPDATA").unwrap_or_else(|| ".".into())).join("Dictagram").join("models_path.txt")
+    settings_root().join("Dictagram").join("models_path.txt")
+}
+
+/// Windows: %APPDATA%. macOS: ~/Library/Application Support.
+fn settings_root() -> PathBuf {
+    #[cfg(windows)]
+    return PathBuf::from(std::env::var_os("APPDATA").unwrap_or_else(|| ".".into()));
+    #[cfg(not(windows))]
+    return home().join("Library").join("Application Support");
+}
+
+/// Windows: %LOCALAPPDATA%. macOS: ~/Library/Application Support.
+fn local_root() -> PathBuf {
+    #[cfg(windows)]
+    return PathBuf::from(std::env::var_os("LOCALAPPDATA").unwrap_or_else(|| ".".into()));
+    #[cfg(not(windows))]
+    return home().join("Library").join("Application Support");
+}
+
+#[cfg(not(windows))]
+fn home() -> PathBuf {
+    PathBuf::from(std::env::var_os("HOME").unwrap_or_else(|| ".".into()))
 }
 
 /// DICTAGRAM_MODELS, else the folder chosen in Settings, else models/ next to the program
@@ -23,7 +44,7 @@ pub fn models_dir() -> PathBuf {
     if let Some(d) = beside.filter(|d| d.is_dir()) {
         return d;
     }
-    PathBuf::from(std::env::var_os("LOCALAPPDATA").unwrap_or_else(|| ".".into())).join("Dictagram").join("models")
+    local_root().join("Dictagram").join("models")
 }
 
 /// Transcribes an audio file: cut at its pauses, each stretch gets its own language and the

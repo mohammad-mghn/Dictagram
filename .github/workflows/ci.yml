@@ -1,0 +1,78 @@
+name: ci
+
+# Builds, tests and smoke-tests Dictagram on every system it supports.
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+env:
+  MODELS_BASE: https://raw.githubusercontent.com/dkaraush/tinyasr/39021c5372df3d311c9968583c60331e03ab097b/models
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup update stable --no-self-update; rustup default stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Build
+        run: cargo build --release
+      - name: Installer
+        run: cargo build --release --manifest-path setup/Cargo.toml
+      - name: Test
+        run: cargo test --release
+      - name: Smoke test (real models, synthetic English speech)
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $ProgressPreference = 'SilentlyContinue'
+          $models = New-Item -ItemType Directory -Force "$PWD\models"
+          foreach ($n in 'silero_vad.onnx','tinylid.bin','tinypar.tpar','en-ru-uk.tzf') {
+            Invoke-WebRequest "$env:MODELS_BASE/$n.gz" -OutFile "$models\$n.gz" -UseBasicParsing
+            $in = [IO.File]::OpenRead("$models\$n.gz"); $out = [IO.File]::Create("$models\$n")
+            $gz = New-Object IO.Compression.GZipStream($in, [IO.Compression.CompressionMode]::Decompress)
+            $gz.CopyTo($out); $gz.Dispose(); $out.Dispose()
+          }
+          Add-Type -AssemblyName System.Speech
+          $tts = New-Object System.Speech.Synthesis.SpeechSynthesizer
+          $format = New-Object System.Speech.AudioFormat.SpeechAudioFormatInfo(16000, [System.Speech.AudioFormat.AudioBitsPerSample]::Sixteen, [System.Speech.AudioFormat.AudioChannel]::Mono)
+          $tts.SetOutputToWaveFile("$PWD\hello.wav", $format)
+          $tts.Speak('The weather is very nice today, and I would like to go for a long walk in the park.')
+          $tts.Dispose()
+          $env:DICTAGRAM_MODELS = "$models"
+          $result = .\target\release\dictagram-cli.exe --export hello.wav
+          if ($LASTEXITCODE -ne 0) { throw 'the command line tool failed' }
+          Write-Output $result
+          if ("$result" -notmatch 'weather' -or "$result" -notmatch 'park') { throw 'recognition failed' }
+      - name: Render the UI
+        run: |
+          Start-Process -Wait .\target\release\Dictagram.exe -ArgumentList '--render', 'shots'
+          Get-ChildItem shots
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows-screens
+          path: shots
+
+  macos:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup update stable --no-self-update && rustup default stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Build
+        run: cargo build --release
+      - name: Test
+        run: cargo test --release
+      - name: Smoke test (real models, synthetic English speech)
+        run: |
+          set -e
+          mkdir models
+          for n in silero_vad.onnx tinylid.bin tinypar.tpar en-ru-uk.tzf; do
+            curl -fsSL "$MODELS_BASE/$n.gz" | gunzip > "models/$n"
+          done
+          say -o hello.wav --file-format=WAVE --data-format=LEI16@16000 "The weather is very nice today, and I would like to go for a long walk in the park."
+          result=$(DICTAGRAM_MODELS="$PWD/models" ./target/release/dictagram-cli --export hello.wav)
+          echo "$result"
+          echo "$result" | grep -q weather
+          echo "$result" | grep -q park

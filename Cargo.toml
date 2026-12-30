@@ -31,7 +31,7 @@ symphonia = { version = "0.5", features = ["mp3", "aac", "isomp4", "mkv", "flac"
 tiny-skia = "0.12"
 tinyasr = { path = "engine" }
 
-[dependencies.windows-sys]
+[target.'cfg(windows)'.dependencies.windows-sys]
 version = "0.101"
 features = [
     "Win32_Foundation",
